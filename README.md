@@ -1,93 +1,174 @@
-# SSH Configuration
+# Exposing SSH for Gitlab on a Rancher Cluster
 
+## The Problem
 
+You’ve set up GitLab, your repos are ready, your CI/CD pipeline is polished… and then you try to push over SSH.
+Nothing. No connection. No progress. Just frustration.
 
-## Getting started
+The problem?
+You can’t SSH into GitLab or push code over SSH because there’s **no ingress over the SSH port**. Yes, you might already have ingress configured for web traffic, but that doesn’t automatically mean you can reach the `gitlab-shell`. The SSH service isn’t exposed to your network.
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+### Understanding the Reasoning
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+Here’s the short version:
 
-## Add your files
+- **Current state**: You have ingress for HTTP/HTTPS, so you can browse GitLab in your browser.
+- **Missing piece**: gitlab-shell (which handles SSH connections) is not accessible externally.
+- **Why**: The service isn’t exposed, so SSH traffic never reaches it.
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+To fix this, we need to make gitlab-shell reachable over your network — and that means exposing it through a **LoadBalancer** and ensuring it’s available at the network level.
 
+## The Fix — Overview
+We’ll solve this in a few steps:
+1. Expose pods to the network so they can be reached.
+1. Create a LoadBalancer for the gitlab-shell service.
+1. Port forward the SSH traffic from your network to the LoadBalancer.
+
+Once this is in place, you’ll be able to connect and push using SSH like a champ.
+## Step-by-Step Guide
+We’ll be using MetalLB to provide LoadBalancer functionality in a bare-metal Kubernetes environment.
+
+### 1. Install MetalLB
+
+Add the MetalLB Helm chart repository:
+```bash
+helm repo add metallb oci://registry-1.docker.io/bitnamicharts/metallb
 ```
-cd existing_repo
-git remote add origin https://gitlab.jonnydeates.com/jonnydeates/ssh-configuration.git
-git branch -M main
-git push -uf origin main
+or just add it through the Rancher UI
+`oci://registry-1.docker.io/bitnamicharts/metallb`
+
+Then install it with default values:
+```bash
+helm install metallb metallb/metallb
+```
+or install it through the Rancher UI...
+
+### 2. Configure the IP Address Pool
+
+Create an IPAddressPool so MetalLB knows which IP addresses it can use for LoadBalancers.
+```yaml
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: ssh-pool
+  namespace: metallb
+spec:
+  addresses:
+    - 192.168.xx.yy-192.168.xx.zz
+    - 192.168.vv.ww
 ```
 
-## Integrate with your tools
 
-- [ ] [Set up project integrations](https://gitlab.jonnydeates.com/jonnydeates/ssh-configuration/-/settings/integrations)
+Create this configuration:
+```bash
+kubectl create -f ipaddresspool.yaml
+```
 
-## Collaborate with your team
+### 3. Set Up Layer 2 Advertisement
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+This step ensures the LoadBalancer IPs can be announced on your network.
+```yaml
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: network-advertisement
+  namespace: metallb
+```
 
-## Test and Deploy
+Create it:
 
-Use the built-in continuous integration in GitLab.
+```bash
+kubectl create -f l2advertisement.yaml
+```
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+### 4. Port Forward on Your Network
+Assuming you have pfSense
 
-***
+On pfSense or your firewall/router:
+- Go to **DHCP Server / OPT 1(Your Network)**
+- Validate your specified IPs in the MetalLB pool are static on that network
+- Go to **Firewall / NAT**
+- Add a rule to **expose SSH port (22)** to the LoadBalancer’s IP.
 
-# Editing this README
+This lets SSH traffic from outside reach the LoadBalancer.
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+### 5. Update GitLab’s values.yaml
 
-## Suggestions for a good README
+In your GitLab Helm chart configuration, set the gitlab-shell service to use a LoadBalancer and listen on port 22:
+```yaml
+gitlab:
+  gitlab-shell:
+    service:
+      type: LoadBalancer
+      externalPort: 22
+```
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+Apply the changes:
 
-## Name
-Choose a self-explaining name for your project.
+```bash
+helm upgrade gitlab gitlab/gitlab -f values.yaml
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+or do it through the Rancher UI, by editing the deployed chart.
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+### 6. Verify the Service
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+Check that the LoadBalancer service is created and assigned an external IP:
+```bash
+kubectl get svc -n gitlab
+```
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+You should see something like:
+```console
+gitlab-shell   LoadBalancer   192.168.50.3   <none>   22/TCP   10m
+```
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+### 7. Test the SSH Connection
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+1. Create an SSH key (skip if you already have one):
+Run the following in your terminal:
+```bash 
+ssh-keygen -t ed25519 -C "your_email@example.com" 
+```
+- When prompted for a file location, press Enter to accept the default (~/.ssh/id_ed25519). 
+- You can set a passphrase for extra security, or leave it empty for no passphrase.
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+If your system doesn’t support Ed25519, use RSA:
+```bash 
+ssh-keygen -t rsa -b 4096 -C "your_email@example.com"
+```
+2. Add your SSH key to the SSH agent:
+```bash
+eval "$(ssh-agent -s)"
+ssh-add ~/.ssh/id_ed25519
+```
+3. Copy the SSH public key:
+```bash
+cat ~/.ssh/id_ed25519.pub
+```
+Copy the entire output.
+4. Add the key to your GitLab account:
+- Go to **User Settings → SSH Keys** in GitLab.
+- Paste the key into the “Key” field.
+- Give it a title and click **Add key**.
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+5. Update your repo’s URL to use SSH:
+```bash
+git remote set-url origin git@gitlab.example.com:namespace/project.git
+```
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+6. Push your code:
+```bash 
+git push 
+```
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+If everything is set up correctly, you should now be able to push over SSH without any issues.
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+## Conclusion
 
-## License
-For open source projects, say how it is licensed.
+With MetalLB providing LoadBalancer support, a configured IP address pool, and proper firewall port forwarding, your GitLab SSH setup should now be fully functional. No more workarounds — just a clean, direct SSH connection to your repos.
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+# Resources
+- [MetalLB Docs](https://metallb.io/)
+- [GitLab Docs](https://docs.gitlab.com/)
+- [Youtube Video]()

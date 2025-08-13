@@ -1,0 +1,5 @@
+gitlab:
+  gitlab-shell:
+    service:
+      type: LoadBalancer
+      externalPort: 22
